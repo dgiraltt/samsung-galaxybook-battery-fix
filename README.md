@@ -50,7 +50,7 @@ Install `dkms` and the kernel headers for your running kernel (Linux **5.18+** r
 
 ### Install
 ```bash
-git clone https://github.com/<your-username>/samsung-galaxybook-battery-fix.git
+git clone https://github.com/dgiraltt/samsung-galaxybook-battery-fix.git
 cd samsung-galaxybook-battery-fix
 sudo bash install.sh
 ```
