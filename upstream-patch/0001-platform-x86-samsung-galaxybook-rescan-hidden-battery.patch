@@ -1,0 +1,104 @@
+From: Samsung Galaxy Book Contributors <contributors@example.com>
+Subject: [PATCH] platform/x86: samsung-galaxybook: Rescan hidden ACPI battery/AC on cold boot
+
+On Samsung Galaxy Book4 laptops (confirmed on Galaxy Book4 Ultra 960XGL,
+BIOS P09ALX through P11ALX), booting unplugged with battery charge >= 30%
+causes H_EC._REG to temporarily fake AC power (PWRS=1, WDC0=0x81). While
+that flag is set, ADP1._STA and BAT1._STA return 0 during Linux's initial
+ACPI bus scan, leaving both devices unenumerated (flags.visited == 0) so
+the ac and battery drivers never bind.
+
+When samsung-galaxybook probes SAM0430, its initial CSFI/CSXI ACPI method
+calls synchronously invoke H_EC.MBFD(1), which clears WDC0, restores PWRS,
+and emits Notify(ADP1, 1) / Notify(BAT1, 1). Because Linux ignores Device
+Check notifications on devices without hotplug scan handlers, ADP1 and
+BAT1 remain missing until a forced ACPI bus scan.
+
+After galaxybook_acpi_init(), schedule a managed work item to rescan any
+unenumerated ACPI0003/PNP0C0A devices whose _STA now reports present under
+acpi_scan_lock. Running asynchronously via devm_work_autocancel() avoids
+deadlocking on acpi_scan_lock if the driver is built-in, and is a no-op
+when AC and battery are already enumerated.
+
+---
+diff --git a/drivers/platform/x86/samsung-galaxybook.c b/drivers/platform/x86/samsung-galaxybook.c
+index b150e1f..4d2fca7 100644
+--- a/drivers/platform/x86/samsung-galaxybook.c
++++ b/drivers/platform/x86/samsung-galaxybook.c
+@@ -13,6 +13,7 @@
+ 
+ #include <linux/acpi.h>
+ #include <linux/bits.h>
++#include <linux/devm-helpers.h>
+ #include <linux/err.h>
+ #include <linux/firmware_attributes.h>
+ #include <linux/i8042.h>
+@@ -56,6 +57,7 @@ struct samsung_galaxybook {
+ 	struct input_dev *input;
+ 
+ 	struct acpi_battery_hook battery_hook;
++	struct work_struct power_rescan_work;
+ 
+ 	u8 profile_performance_modes[PLATFORM_PROFILE_LAST];
+ };
+@@ -1366,6 +1368,41 @@ static int galaxybook_acpi_init(struct samsung_galaxybook *galaxybook)
+  * Platform driver
+  */
+ 
++static acpi_status galaxybook_rescan_power_supply_cb(acpi_handle handle, u32 lvl,
++						     void *context, void **rv)
++{
++	struct samsung_galaxybook *galaxybook = context;
++	struct acpi_device *adev;
++	unsigned long long sta = 0;
++	bool enumerated;
++
++	acpi_scan_lock_acquire();
++	adev = acpi_get_acpi_dev(handle);
++	enumerated = acpi_device_enumerated(adev);
++	acpi_dev_put(adev);
++
++	if (!enumerated &&
++	    ACPI_SUCCESS(acpi_evaluate_integer(handle, "_STA", NULL, &sta)) &&
++	    (sta & ACPI_STA_DEVICE_PRESENT)) {
++		dev_info(&galaxybook->platform->dev,
++			 "rescanning unenumerated ACPI power supply device (_STA=0x%llx)\n",
++			 sta);
++		acpi_bus_scan(handle);
++	}
++	acpi_scan_lock_release();
++
++	return AE_OK;
++}
++
++static void galaxybook_power_rescan_work_fn(struct work_struct *work)
++{
++	struct samsung_galaxybook *galaxybook =
++		container_of(work, struct samsung_galaxybook, power_rescan_work);
++
++	acpi_get_devices("ACPI0003", galaxybook_rescan_power_supply_cb, galaxybook, NULL);
++	acpi_get_devices("PNP0C0A", galaxybook_rescan_power_supply_cb, galaxybook, NULL);
++}
++
+ static int galaxybook_probe(struct platform_device *pdev)
+ {
+ 	struct acpi_device *adev = ACPI_COMPANION(&pdev->dev);
+@@ -1395,6 +1432,18 @@ static int galaxybook_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&galaxybook->platform->dev, err,
+ 				     "failed to initialize ACPI device\n");
+ 
++	/*
++	 * Some Galaxy Book firmware revisions temporarily hide ADP1/BAT1
++	 * (_STA == 0) during an unplugged cold boot until CSFI/CSXI triggers
++	 * H_EC.MBFD(1). Rescan asynchronously so we never deadlock if
++	 * acpi_scan_lock is held during probe.
++	 */
++	err = devm_work_autocancel(&pdev->dev, &galaxybook->power_rescan_work,
++				   galaxybook_power_rescan_work_fn);
++	if (err)
++		return err;
++	schedule_work(&galaxybook->power_rescan_work);
++
+ 	err = galaxybook_platform_profile_init(galaxybook);
+ 	if (!err)
+ 		galaxybook->has_performance_mode = true;
